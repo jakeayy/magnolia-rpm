@@ -1,0 +1,130 @@
+name: Build and release RPM
+
+on:
+  schedule:
+    - cron: "17 6 * * *"   # daily, 06:17 UTC
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream version to build (blank = latest)"
+        required: false
+      pkg_release:
+        description: "RPM release number (bump to re-release the same version)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_RELEASE: ${{ inputs.pkg_release || '1' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_VERSION" ]; then
+            ver="${INPUT_VERSION#v}"
+          else
+            # /releases/latest skips upstream pre-releases
+            ver=$(gh api repos/magnolia-org/magnolia/releases/latest --jq .tag_name)
+            ver="${ver#v}"
+          fi
+          if ! printf '%s' "$ver" | grep -Eq '^[0-9][0-9A-Za-z.+~_]*$'; then
+            echo "Unexpected version: $ver" >&2; exit 1
+          fi
+          if ! printf '%s' "$INPUT_RELEASE" | grep -Eq '^[0-9]+$'; then
+            echo "pkg_release must be a number" >&2; exit 1
+          fi
+          tag="v${ver}-${INPUT_RELEASE}"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists, nothing to do."
+            build=false
+          else
+            echo "Will build $tag"
+            build=true
+          fi
+          {
+            echo "version=$ver"
+            echo "tag=$tag"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    container: registry.fedoraproject.org/fedora:latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+      PKG_RELEASE: ${{ inputs.pkg_release || '1' }}
+    steps:
+      - name: Install tools
+        run: dnf -y install rpm-build binutils curl git gh
+
+      - uses: actions/checkout@v4
+
+      - name: Build RPM
+        run: scripts/build-rpm.sh "$VERSION"
+
+      - name: Test install
+        run: |
+          set -euo pipefail
+          dnf -y install dist/*.rpm
+          rpm -q magnolia
+          missing=$(ldd /opt/magnolia/bin/magnolia-tauri-app | grep 'not found' || true)
+          if [ -n "$missing" ]; then
+            echo "Unresolved libraries after install:" >&2
+            echo "$missing" >&2
+            exit 1
+          fi
+          test -x /usr/bin/magnolia
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          rpm=$(ls dist/*.rpm)
+          # Same file under a fixed name, so .../releases/latest/download/magnolia.x86_64.rpm
+          # always points at the newest build
+          mkdir -p dist/stable
+          cp "$rpm" dist/stable/magnolia.x86_64.rpm
+          {
+            echo "Magnolia ${VERSION}, repackaged as an RPM from the official upstream .deb."
+            echo
+            echo "Upstream release: https://github.com/magnolia-org/magnolia/releases/tag/v${VERSION}"
+            echo
+            echo "Install or upgrade:"
+            echo
+            echo '```'
+            echo "sudo dnf install https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/magnolia.x86_64.rpm"
+            echo '```'
+            echo
+            echo "\`magnolia.x86_64.rpm\` and \`$(basename "$rpm")\` are the same file."
+            echo
+            echo "SHA-256 of the upstream .deb this was built from:"
+            echo
+            echo '```'
+            cat dist/upstream-deb.sha256
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" "$rpm" dist/stable/magnolia.x86_64.rpm \
+            -R "$GITHUB_REPOSITORY" \
+            --title "Magnolia ${VERSION} (RPM ${PKG_RELEASE})" \
+            --notes-file notes.md \
+            --latest
