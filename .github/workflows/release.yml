@@ -75,7 +75,7 @@ jobs:
       - name: Install tools
         run: dnf -y install rpm-build binutils curl git gh
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build RPM
         run: scripts/build-rpm.sh "$VERSION"
